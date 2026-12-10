@@ -1,0 +1,6 @@
+# The pools where Agent Plane can place agents (platform docs/agent-plane.md §6).
+pools:
+  - id: cloud-shared
+    description: The cloud backend of the Sand POC control plane (sand-control in rg-sand).
+    owner: { kind: platform, id: platform }
+    hostsAgents: true

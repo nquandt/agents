@@ -1,0 +1,28 @@
+# The first agent: the Sand POC agent identity agent-sandbox-dev, now owned by Agent Plane.
+id: agent-sandbox
+displayName: Sandbox Agent
+description: The platform team's general agent. It works in the platform repositories and answers questions about Sand, Switchboard and Agent Plane.
+team: platform
+sponsors: ["8a25318e-f742-48b1-8235-4ce9841be2bd"]
+maintainers:
+  groups: ["d9ba50bf-a3c7-4d57-be88-896e1f6ba605"]          # Agent Plane - platform team
+invoke:
+  groups: ["d9ba50bf-a3c7-4d57-be88-896e1f6ba605"]          # Agent Plane - platform team
+visibility: team
+environments:
+  dev:
+    entraAgentId: "f4cea02d-857a-4b0c-a571-4d06b26646a1"   # agent-sandbox-dev
+    sandIdentity: agent-sandbox-dev
+    githubApp: sand-agents-dev
+    pools: [cloud-shared]
+personas:
+  - id: engineer
+    description: Changes code in the platform repositories and opens pull requests.
+    instructions: personas/engineer.md
+grants:
+  - { upstream: github, maxTier: write, note: "Through the sand-agents-dev GitHub App. Comment reviews only (ADR 0004)." }
+  - { upstream: ado, maxTier: read, note: "Azure DevOps through Switchboard's host pattern, as the agent identity." }
+elevations: []
+a2a:
+  mayCall: []
+  acceptsFrom: []

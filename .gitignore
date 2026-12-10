@@ -1,0 +1,11 @@
+.publish/
+node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+# Local profiles and identity lists
+*-profile.json
+identities*.json
