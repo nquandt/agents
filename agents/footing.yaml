@@ -8,8 +8,13 @@ sponsors: ["8a25318e-f742-48b1-8235-4ce9841be2bd"]
 maintainers:
   groups: ["d9ba50bf-a3c7-4d57-be88-896e1f6ba605"]          # Agent Plane - platform team
 invoke:
-  # The Footing service calls /v1/runs as itself: its managed identity footing-id.
-  services: ["16606612-91eb-4026-bd8b-098176f98601"]         # footing-id (client ID)
+  # The Footing service calls /v1/runs as itself. Its own identity for Agent Plane is footing-agentplane-id: Sand
+  # refuses a service with the app ID of an agent identity (footing-id is the agent identity below), and a person
+  # grants this service in Sand for on-behalf-of runs (platform ADR 0015, R-7). footing-id stays until Footing uses
+  # the new identity; then it is removed here.
+  services:
+    - "2defb025-1f2b-498e-afb2-ba447058c538"                  # footing-agentplane-id (client ID)
+    - "16606612-91eb-4026-bd8b-098176f98601"                  # footing-id (client ID), until Footing moves
 visibility: team
 environments:
   dev:
