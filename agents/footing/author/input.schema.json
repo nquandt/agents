@@ -30,6 +30,10 @@
     "repoUrl": { "type": "string", "minLength": 8, "maxLength": 300, "description": "The repository to change." },
     "branch": { "type": "string", "maxLength": 200, "description": "The branch the commit is on (for the record)." },
     "ref": { "type": "string", "minLength": 7, "maxLength": 64, "description": "The commit to start from." },
+    "readOnly": {
+      "type": "boolean",
+      "description": "true: your copy is read-only. Give each file's complete new text in files[].content; Footing writes it."
+    },
     "checks": {
       "type": "array",
       "maxItems": 30,
