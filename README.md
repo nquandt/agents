@@ -34,10 +34,10 @@ first with no `--entra-agent-id` (it writes nothing and prints how to make the i
 ## Publish
 
 A push to `main` runs `publish.yml`: it checks the definitions, uploads them to Agent Plane's POC file share
-(`/data/registry` in `rg-agentplane`) and restarts Agent Plane. An agent change needs no Agent Plane release.
+(`/data/registry` in Agent Plane's resource group) and restarts Agent Plane. An agent change needs no Agent Plane release.
 The workflow runs on a GitHub-hosted runner in the environment `poc` (deployments from `main` only) and signs in with
-OIDC as the Entra app `agents-publish` (federated credential `agents-poc-public`), which can write only that share and
-restart only that app. Its Azure identifiers are environment secrets of `poc`. A manual run (`workflow_dispatch`)
+OIDC as an Entra app (a federated credential for the environment `poc`) that can write only that share and restart
+only that app. Its Azure identifiers are environment secrets of `poc`. A manual run (`workflow_dispatch`)
 publishes `main` again.
 
 ### Another organization
