@@ -8,7 +8,7 @@ not change it.
 | `pools.yaml` | The pools (Sand backends) where agents can run. |
 | `agents/<id>.yaml` | One agent definition. The file name is the agent ID. Schema: `nquandt/agentplane` `src/registry/schema.ts`. |
 | `agents/<id>/` | Files that a definition names, such as persona instructions. |
-| `tools/agentplane.js` | A bundle of the `agentplane` CLI: `check` for CI, `agent new` for a new agent (`tools/VERSION` names its commit). Build it again when the schema changes. |
+| `tools/agentplane.js` | A bundle of the `agentplane` CLI: `check` for CI, `agent new` for a new agent (`tools/VERSION` names the Agent Plane version it was built from). Build it again from `nquandt/agentplane` when the registry schema changes. |
 
 ## Add an agent
 
@@ -22,7 +22,8 @@ first with no `--entra-agent-id` (it writes nothing and prints how to make the i
 
 1. Open a pull request. The owners of the agent (`.github/CODEOWNERS`) review it.
 2. CI runs `agentplane check`. A registry with an error is refused as a whole.
-3. After the merge, deploy Agent Plane again. It reads the registry at the start.
+3. After the merge, `publish.yml` publishes the registry and restarts Agent Plane, which reads the registry at the
+   start (see [Publish](#publish)). No Agent Plane release is needed.
 
 ## Rules
 
@@ -34,7 +35,10 @@ first with no `--entra-agent-id` (it writes nothing and prints how to make the i
 
 A push to `main` runs `publish.yml`: it checks the definitions, uploads them to Agent Plane's POC file share
 (`/data/registry` in `rg-agentplane`) and restarts Agent Plane. An agent change needs no Agent Plane release.
-The workflow signs in as the Entra app `agents-publish`, which can write only that share and restart only that app.
+The workflow runs on a GitHub-hosted runner in the environment `poc` (deployments from `main` only) and signs in with
+OIDC as the Entra app `agents-publish` (federated credential `agents-poc-public`), which can write only that share and
+restart only that app. Its Azure identifiers are environment secrets of `poc`. A manual run (`workflow_dispatch`)
+publishes `main` again.
 
 ### Another organization
 
