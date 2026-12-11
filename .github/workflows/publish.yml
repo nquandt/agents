@@ -1,8 +1,8 @@
 name: publish
 # Publish the agent definitions to Agent Plane's POC file share and restart Agent Plane (scripts/publish.sh).
 # It runs on a push to main; a manual run publishes main again. A GitHub-hosted runner: az comes with the runner image
-# and signs in with OIDC. The Azure identifiers are read from environment secrets of the same name (masked in the
-# logs); the environment variables are the fallback (not masked).
+# and signs in with OIDC (federated credential agents-poc-public, environment poc, which allows main only). The Azure
+# identifiers are environment secrets of poc (masked in the logs); the `vars.` fallback is unused (no variables are set).
 on:
   push:
     branches: [main]
