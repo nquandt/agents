@@ -20718,9 +20718,11 @@ function webHandler(dir) {
 // src/sand.ts
 class SandError extends Error {
   status;
-  constructor(status, message2) {
+  code;
+  constructor(status, message2, code = null) {
     super(message2);
     this.status = status;
+    this.code = code;
     this.name = "SandError";
   }
 }
@@ -20764,16 +20766,30 @@ class FakeSand {
   defaultAnswer(prompt) {
     return fakeAnswer(prompt);
   }
+  checkActor(actor) {
+    if (actor === undefined)
+      return;
+    const user = /^user:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
+    if (!user && !/^agent:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(actor)) {
+      throw new SandError(400, 'the header x-sand-actor must be "user:<object ID>" or "agent:<id>"');
+    }
+  }
   checkIdentity(identity) {
     if (this.identities.length > 0 && !this.identities.includes(identity)) {
       throw new SandError(403, `the identity "${identity}" is not in the list of this host`);
     }
   }
-  session(identity, sessionId) {
-    this.checkIdentity(identity);
+  ownerOf(owner) {
+    return owner.onBehalfOf ? `user:${owner.onBehalfOf.toLowerCase()}` : `agent:${owner.identity}`;
+  }
+  session(owner, sessionId) {
+    if (!owner.onBehalfOf)
+      this.checkIdentity(owner.identity);
     const session = this.sessions.get(sessionId);
-    if (!session || session.identity !== identity)
+    const otherOrigin = Boolean(owner.onBehalfOf) && (session?.via[0] ?? null) !== (owner.via?.[0] ?? null);
+    if (!session || session.identity !== owner.identity || session.owner !== this.ownerOf(owner) || otherOrigin) {
       throw new SandError(404, "no such session");
+    }
     return session;
   }
   log(session, type, actor, data) {
@@ -20860,7 +20876,7 @@ class FakeSand {
     }
   }
   async cancelPrompt(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     const prompt = session.prompts.find((entry) => entry.id === input2.promptId);
     if (!prompt)
       throw new SandError(404, "no such prompt");
@@ -20871,12 +20887,30 @@ class FakeSand {
     this.changed(session);
   }
   async archiveSession(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     session.archived = true;
     this.log(session, "session.archived", input2.actor, {});
   }
+  sandboxDeletes = [];
+  deleteTries = 0;
+  failDeletes = 0;
+  async deleteSandbox(input2) {
+    if (!input2.onBehalfOf)
+      this.checkIdentity(input2.identity);
+    this.checkActor(input2.actor);
+    this.deleteTries += 1;
+    if (this.failDeletes > 0) {
+      this.failDeletes -= 1;
+      throw new SandError(503, "Sand is not there");
+    }
+    const owner = this.ownerOf(input2);
+    const owned = [...this.sessions.values()].some((session) => session.owner === owner && session.identity === input2.identity && session.ref.sandboxId === input2.sandboxId && (!input2.onBehalfOf || (session.via[0] ?? null) === (input2.via?.[0] ?? null)));
+    if (!owned || this.sandboxDeletes.some((entry) => entry.sandboxId === input2.sandboxId))
+      throw new SandError(404, "no such sandbox");
+    this.sandboxDeletes.push({ sandboxId: input2.sandboxId, actor: input2.actor });
+  }
   async interrupt(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     const prompt = session.prompts.find((entry) => entry.status === "processing" && !entry.final);
     if (!prompt)
       throw new SandError(409, "there is no processing prompt to interrupt without a connected bridge");
@@ -20894,8 +20928,14 @@ class FakeSand {
     return { interrupted: true };
   }
   async createSession(input2) {
-    this.checkIdentity(input2.identity);
-    const key = `${input2.identity}/${input2.clientRequestId}`;
+    if (!input2.onBehalfOf)
+      this.checkIdentity(input2.identity);
+    this.checkActor(input2.actor);
+    if (input2.onBehalfOf && (!input2.policy?.git || !input2.policy.repositories)) {
+      throw new SandError(400, 'a session that an agent host makes for a person needs "policy.git" and "policy.repositories"', "policy_required");
+    }
+    const owner = this.ownerOf(input2);
+    const key = `${owner}/${input2.identity}/${input2.clientRequestId}`;
     const found = this.creates.get(key);
     if (found)
       return found;
@@ -20903,6 +20943,8 @@ class FakeSand {
     const ref = { sandboxId: `sbx-${n}`, sessionId: `ses-${n}` };
     const session = {
       identity: input2.identity,
+      owner,
+      via: [...input2.via ?? []],
       ref,
       title: input2.title,
       labels: input2.labels,
@@ -20919,13 +20961,14 @@ class FakeSand {
       receipts: new Map,
       listeners: new Set
     };
-    this.log(session, "session.created", input2.actor, { title: input2.title, owner: `agent:${input2.identity}` });
+    this.log(session, "session.created", input2.actor, { title: input2.title, owner });
     this.sessions.set(ref.sessionId, session);
     this.creates.set(key, ref);
     return ref;
   }
   async sendPrompt(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    this.checkActor(input2.actor);
+    const session = this.session(input2, input2.sessionId);
     const found = session.receipts.get(input2.clientRequestId);
     if (found)
       return { promptId: found };
@@ -20946,7 +20989,7 @@ class FakeSand {
     return { promptId };
   }
   async transcript(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     const items = [...session.items.values()].filter((entry) => entry.lastSeq > input2.after).sort((a, b) => a.lastSeq - b.lastSeq);
     const open2 = session.prompts.filter((prompt) => !prompt.final).map(({ id, author, content, status, createdAt }) => ({ id, author, content, status, createdAt }));
     const last = session.prompts.at(-1);
@@ -20960,7 +21003,7 @@ class FakeSand {
     };
   }
   async waitPrompt(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     const prompt = session.prompts.find((entry) => entry.id === input2.promptId);
     if (!prompt)
       throw new SandError(404, "no such prompt");
@@ -20985,7 +21028,7 @@ class FakeSand {
     return { status: status() };
   }
   async events(input2) {
-    const session = this.session(input2.identity, input2.sessionId);
+    const session = this.session(input2, input2.sessionId);
     const events = session.events.filter((event) => event.seq > input2.after);
     return { events, cursor: session.events.length };
   }
@@ -21018,9 +21061,14 @@ class HttpSandClient {
   async call(method, path, who, body, extra = {}) {
     const headers = {
       authorization: `Bearer ${await this.options.token()}`,
-      accept: "application/json",
-      "x-sand-owner": `agent:${who.identity}`
+      accept: "application/json"
     };
+    if (who.onBehalfOf)
+      headers["x-sand-on-behalf-of"] = who.onBehalfOf;
+    else
+      headers["x-sand-owner"] = `agent:${who.identity}`;
+    if (who.via && who.via.length > 0)
+      headers["x-via"] = who.via.join(",");
     if (who.actor)
       headers["x-sand-actor"] = who.actor;
     if (who.actor && who.actorName) {
@@ -21045,8 +21093,8 @@ class HttpSandClient {
       data = null;
     }
     if (!response.ok) {
-      const message2 = data?.error;
-      throw new SandError(response.status, message2?.message ?? (text.slice(0, 300) || response.statusText));
+      const error62 = data?.error;
+      throw new SandError(response.status, error62?.message ?? (text.slice(0, 300) || response.statusText), error62?.code ?? null);
     }
     return data;
   }
@@ -21111,6 +21159,9 @@ class HttpSandClient {
   }
   async archiveSession(input2) {
     await this.call("PATCH", this.sessionPath(input2.sessionId), input2, { archived: true });
+  }
+  async deleteSandbox(input2) {
+    await this.call("DELETE", `/v1/sandboxes/${encodeURIComponent(input2.sandboxId)}`, input2);
   }
   async events(input2) {
     const transcript = await this.transcript(input2);
@@ -21311,6 +21362,62 @@ function exampleValue(schema) {
 // src/runs/policy.ts
 var GIT_ORDER = ["none", "read", "push-branch"];
 var PULL_REQUEST_ORDER = ["none", "draft", "open"];
+var MAX_REPOSITORIES = 20;
+var KEY_PART = /^[A-Za-z0-9._~-]+$/;
+var AZURE_PART = /^[A-Za-z0-9._~-]+(?: [A-Za-z0-9._~-]+)*$/;
+function repositoryKey(text) {
+  const value = text.trim();
+  if (!value || value.length > 2000)
+    return null;
+  let host;
+  let path;
+  const short = /^[^@/\s]+@([^:/\s]+):(?!\/)(.+)$/.exec(value);
+  if (/^(https?|ssh|git):\/\//i.test(value)) {
+    let url2;
+    try {
+      url2 = new URL(value);
+    } catch {
+      return null;
+    }
+    host = url2.hostname;
+    path = url2.pathname;
+  } else if (short) {
+    host = short[1];
+    path = short[2];
+  } else if (value.includes("://") || !value.includes("/")) {
+    return null;
+  } else {
+    const twoParts = value.split("/").length === 2;
+    host = twoParts ? "github.com" : value.slice(0, value.indexOf("/"));
+    path = twoParts ? value : value.slice(value.indexOf("/") + 1);
+  }
+  host = host.toLowerCase();
+  let parts;
+  try {
+    parts = path.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
+  } catch {
+    return null;
+  }
+  if (parts.length > 0)
+    parts[parts.length - 1] = parts.at(-1).replace(/\.git$/i, "");
+  if (host === "github.com" || host === "www.github.com") {
+    return parts.length === 2 && parts.every((part) => KEY_PART.test(part) && part !== "." && part !== "..") ? parts.join("/") : null;
+  }
+  if (host === "dev.azure.com" || host.endsWith(".visualstudio.com")) {
+    const organization = host === "dev.azure.com" ? parts.shift() : host.slice(0, -".visualstudio.com".length);
+    if (host !== "dev.azure.com" && parts[0]?.toLowerCase() === "defaultcollection")
+      parts.shift();
+    const git = parts.indexOf("_git");
+    const [project, repo] = git < 0 ? parts : git <= 1 && parts.length === git + 2 ? [git === 1 ? parts[0] : parts[git + 1], parts[git + 1]] : [];
+    if (git < 0 && parts.length !== 2)
+      return null;
+    const all = [organization, project, repo];
+    return all.every((part) => part !== undefined && AZURE_PART.test(part)) ? `dev.azure.com/${all.join("/")}` : null;
+  }
+  if (!/^[a-z0-9.-]+$/.test(host) || parts.length < 2 || parts.length > 8)
+    return null;
+  return parts.every((part) => KEY_PART.test(part) && part !== "." && part !== "..") ? `${host}/${parts.join("/")}` : null;
+}
 function narrowCapabilities(...levels) {
   const git = Math.min(...levels.map((level) => GIT_ORDER.indexOf(level.git)));
   const pullRequest = Math.min(...levels.map((level) => PULL_REQUEST_ORDER.indexOf(level.pullRequest)));
@@ -21325,11 +21432,12 @@ function widens(most, wanted) {
   return out;
 }
 var branchPrefix = (agentId) => `agent/${agentId}/`;
-function sessionPolicy(agentId, capabilities) {
+function sessionPolicy(agentId, capabilities, repositories) {
   return {
     git: capabilities.git,
     ...capabilities.git === "push-branch" ? { branchPrefix: branchPrefix(agentId) } : {},
-    pullRequest: capabilities.pullRequest
+    pullRequest: capabilities.pullRequest,
+    ...repositories ? { repositories } : {}
   };
 }
 var PULL_REQUEST_UPSTREAMS = ["github", "azure-devops", "ado", "gitlab", "bitbucket"];
@@ -21338,7 +21446,7 @@ var PULL_REQUEST_UPSTREAMS = ["github", "azure-devops", "ado", "gitlab", "bitbuc
 import { Database } from "bun:sqlite";
 var RUN_STATUSES = ["queued", "running", "resuming", "succeeded", "failed", "cancelled", "timed_out"];
 var isTerminal = (status) => status === "succeeded" || status === "failed" || status === "cancelled" || status === "timed_out";
-var JSON_FIELDS = new Set(["metadata", "input", "error", "output", "outputs", "invalid"]);
+var JSON_FIELDS = new Set(["metadata", "input", "error", "output", "outputs", "invalid", "repositories"]);
 var COLUMNS = {
   id: "id",
   agent: "agent",
@@ -21346,6 +21454,8 @@ var COLUMNS = {
   caller: "caller",
   callerName: "caller_name",
   requestedBy: "requested_by",
+  owner: "owner",
+  repositories: "repositories",
   correlationId: "correlation_id",
   metadata: "metadata",
   input: "input",
@@ -21370,6 +21480,9 @@ var COLUMNS = {
   identity: "identity",
   sessionId: "session_id",
   sandboxId: "sandbox_id",
+  sandboxCleanup: "sandbox_cleanup",
+  sandboxCleanupAttempts: "sandbox_cleanup_attempts",
+  sandboxCleanupError: "sandbox_cleanup_error",
   promptId: "prompt_id",
   cancelRequested: "cancel_requested",
   createdAt: "created_at",
@@ -21406,7 +21519,12 @@ var ADDED_COLUMNS = [
   ["callback_url", "TEXT"],
   ["resumes", "INTEGER NOT NULL DEFAULT 0"],
   ["activity_seq", "INTEGER NOT NULL DEFAULT 0"],
-  ["activity_at", "TEXT"]
+  ["activity_at", "TEXT"],
+  ["sandbox_cleanup", "TEXT"],
+  ["sandbox_cleanup_attempts", "INTEGER NOT NULL DEFAULT 0"],
+  ["sandbox_cleanup_error", "TEXT"],
+  ["owner", "TEXT"],
+  ["repositories", "TEXT"]
 ];
 var deliveryFromRow = (row) => ({
   id: String(row.id),
@@ -21491,6 +21609,9 @@ class RunStore {
       this.db.query(`UPDATE runs SET ${fields.map((f) => `${COLUMNS[f]} = ?`).join(", ")} WHERE id = ?`).run(...fields.map((f) => toRow(f, patch[f])), id);
     }
     return this.get(id);
+  }
+  cleanupDue(maxAttempts, limit = 100) {
+    return this.db.query("SELECT * FROM runs WHERE sandbox_cleanup IN ('pending', 'failed') AND sandbox_cleanup_attempts < ? ORDER BY finished_at, created_at LIMIT ?").all(maxAttempts, limit).map(fromRow);
   }
   active(limit = 100) {
     return this.db.query("SELECT * FROM runs WHERE status IN ('queued', 'running', 'resuming') ORDER BY created_at LIMIT ?").all(limit).map(fromRow);
@@ -21592,7 +21713,7 @@ function rpc(id, result) {
 function rpcError(id, code, message2, status = 200) {
   return Response.json({ jsonrpc: "2.0", id: id ?? null, error: { code, message: message2 } }, { status });
 }
-async function handleRunTools(request, sessionId, options, principal = null) {
+async function handleRunTools(request, sessionId, options, principal) {
   if (request.method === "GET" || request.method === "DELETE")
     return new Response(null, { status: 405, headers: { allow: "POST" } });
   if (request.method !== "POST")
@@ -21624,8 +21745,10 @@ async function handleRunTools(request, sessionId, options, principal = null) {
   const run = sessionId ? options.store.bySession(sessionId) : null;
   if (!run)
     return rpcError(id, -32001, sessionId ? "this Sand session is not an Agent Plane run" : "the x-sand-session header is missing");
-  if (principal !== null && principal.toLowerCase() !== `agent:${run.identity}`.toLowerCase()) {
-    return rpcError(id, -32001, "the sandbox's identity is not the identity of this run");
+  if (!principal)
+    return rpcError(id, -32001, "the x-sand-principal header is missing");
+  if (principal.toLowerCase() !== (run.owner ?? `agent:${run.identity}`).toLowerCase()) {
+    return rpcError(id, -32001, "the sandbox's owner is not the owner of this run");
   }
   const output2 = options.output(run);
   if (!output2)
@@ -21759,7 +21882,40 @@ function runMcpServers(persona, gateway, pullRequest = persona.capabilities.pull
 var MAX_WAIT_SECONDS = 25;
 var MAX_RESUMES = 2;
 var INACTIVITY_SECONDS = 300;
-var actorOf = (run) => run.caller;
+var MAX_CLEANUP_ATTEMPTS = 5;
+var sandOwner = (run) => ({
+  identity: run.identity,
+  onBehalfOf: run.owner ? run.owner.slice("user:".length) : null,
+  via: run.caller.startsWith("service:") ? [run.caller] : []
+});
+var actorOf = (run) => run.caller.startsWith("service:") ? run.requestedBy ?? run.owner ?? `agent:${run.identity}` : run.caller;
+var actorNameOf = (run) => {
+  if (!run.caller.startsWith("service:"))
+    return run.callerName;
+  return actorOf(run).startsWith("agent:") ? run.callerName ?? run.caller : null;
+};
+function refusal(run, error62) {
+  const origin = run.caller.startsWith("service:") ? `the service ${run.callerName ? `"${run.callerName}" (${run.caller})` : run.caller}` : "Agent Plane";
+  const appId = run.caller.startsWith("service:") ? run.caller.slice("service:".length) : "agentplane";
+  switch (error62.code) {
+    case "grant_required":
+      return {
+        code: "grant_required",
+        message: `the person has no grant in Sand for ${origin} (never granted, revoked or ended): the person grants it in Sand (Settings \u2192 Services, or "sand services grant ${appId}"), then starts the run again. Sand: ${error62.message}`
+      };
+    case "login_required":
+      return {
+        code: "login_required",
+        message: `the person has no valid model login, or no Git login for a repository of the run, in Sand: the person signs in to Sand (for example "sand login github-copilot" and "sand login github"), then starts the run again. The agent's logins are never used for a person. Sand: ${error62.message}`
+      };
+    case "policy_required":
+      return { code: "policy_required", message: `Sand needs the Git policy and the repository list of a person's run: ${error62.message}` };
+    case "forbidden":
+      return { code: "forbidden", message: `Sand refused the run: ${error62.message}` };
+    default:
+      return null;
+  }
+}
 async function stableId(scope, value) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${scope}
 ${value}`));
@@ -21811,6 +21967,7 @@ var isAssistant = (item) => item.kind === "assistant_message";
 class RunEngine {
   options;
   now;
+  cleaning = new Map;
   constructor(options) {
     this.options = options;
     this.now = options.now ?? (() => new Date);
@@ -21821,17 +21978,59 @@ class RunEngine {
     return next;
   }
   finish(run, status, patch = {}) {
-    const next = this.save(run, { ...patch, status, finishedAt: this.now().toISOString() });
-    if (next.sessionId)
-      this.archive(next);
+    const sandboxId = patch.sandboxId === undefined ? run.sandboxId : patch.sandboxId;
+    const cleanup = sandboxId ? this.options.sandboxCleanup === "keep" ? "kept" : "pending" : null;
+    const next = this.save(run, { ...patch, status, finishedAt: this.now().toISOString(), sandboxCleanup: cleanup });
+    if (next.sessionId || cleanup === "pending")
+      this.track(next.id, this.close(next));
     return next;
+  }
+  track(id, work) {
+    const done = work.catch((error62) => (this.options.log ?? console.error)(`agentplane: the cleanup of run ${id} failed: ${error62 instanceof Error ? error62.message : error62}`)).finally(() => this.cleaning.delete(id));
+    this.cleaning.set(id, done);
+    return done;
+  }
+  async close(run) {
+    if (run.sessionId)
+      await this.archive(run);
+    if (run.sandboxCleanup === "pending")
+      await this.deleteSandbox(run);
+  }
+  async deleteSandbox(run) {
+    const current = this.options.store.get(run.id);
+    if (!current || !isTerminal(current.status) || !current.sandboxId)
+      return;
+    const attempts = current.sandboxCleanupAttempts + 1;
+    try {
+      await this.options.sand.deleteSandbox({ ...sandOwner(current), sandboxId: current.sandboxId, actor: actorOf(current) });
+    } catch (error62) {
+      if (!(error62 instanceof SandError && error62.status === 404)) {
+        const message2 = error62 instanceof Error ? error62.message : String(error62);
+        const last = attempts >= MAX_CLEANUP_ATTEMPTS;
+        (this.options.log ?? console.error)(`agentplane: the delete of sandbox ${current.sandboxId} of run ${current.id} failed (try ${attempts} of ${MAX_CLEANUP_ATTEMPTS}${last ? ", the last; Sand's idle stop stops it" : ""}): ${message2}`);
+        this.save(current, { sandboxCleanup: "failed", sandboxCleanupAttempts: attempts, sandboxCleanupError: message2.slice(0, 500) });
+        return;
+      }
+    }
+    this.save(current, { sandboxCleanup: "deleted", sandboxCleanupAttempts: attempts, sandboxCleanupError: null });
+  }
+  async retryCleanups() {
+    for (const run of this.options.store.cleanupDue(MAX_CLEANUP_ATTEMPTS)) {
+      if (this.cleaning.has(run.id))
+        continue;
+      await this.track(run.id, run.sandboxCleanup === "pending" && run.sandboxCleanupAttempts === 0 ? this.close(run) : this.deleteSandbox(run));
+    }
+  }
+  async settled() {
+    while (this.cleaning.size > 0)
+      await Promise.all([...this.cleaning.values()]);
   }
   fail(run, status, error62, patch = {}) {
     return this.finish(run, status, { ...patch, error: error62 });
   }
   async archive(run) {
     try {
-      await this.options.sand.archiveSession({ identity: run.identity, sessionId: run.sessionId, actor: actorOf(run) });
+      await this.options.sand.archiveSession({ ...sandOwner(run), sessionId: run.sessionId, actor: actorOf(run) });
     } catch {}
   }
   async stop(run) {
@@ -21839,12 +22038,12 @@ class RunEngine {
       return;
     const sand = this.options.sand;
     try {
-      await sand.interrupt({ identity: run.identity, sessionId: run.sessionId, actor: actorOf(run), clientRequestId: await stableId("run-stop", `${run.id}/${run.promptId}`) });
+      await sand.interrupt({ ...sandOwner(run), sessionId: run.sessionId, actor: actorOf(run), clientRequestId: await stableId("run-stop", `${run.id}/${run.promptId}`) });
     } catch (error62) {
       if (!(error62 instanceof SandError && error62.status === 409))
         return;
       try {
-        await sand.cancelPrompt({ identity: run.identity, sessionId: run.sessionId, promptId: run.promptId, actor: actorOf(run) });
+        await sand.cancelPrompt({ ...sandOwner(run), sessionId: run.sessionId, promptId: run.promptId, actor: actorOf(run) });
       } catch {}
     }
   }
@@ -21856,9 +22055,9 @@ class RunEngine {
     try {
       if (!run.sessionId) {
         const ref = await sand.createSession({
-          identity: run.identity,
+          ...sandOwner(run),
           actor: actorOf(run),
-          actorName: run.callerName,
+          actorName: actorNameOf(run),
           title: session.title,
           labels: session.labels,
           instructions: session.instructions,
@@ -21873,10 +22072,10 @@ class RunEngine {
       if (!run.promptId) {
         const resume = run.resumes > 0;
         const { promptId } = await sand.sendPrompt({
-          identity: run.identity,
+          ...sandOwner(run),
           sessionId: run.sessionId,
           actor: actorOf(run),
-          actorName: run.callerName,
+          actorName: actorNameOf(run),
           content: resume ? resumePrompt(run.input, outputState(session.output, run.outputs, run.invalid), run.error?.message ?? "", session.mode) : prompt,
           clientRequestId: await stableId("run-prompt", resume ? `${run.id}/r${run.resumes}` : `${run.id}/0`)
         });
@@ -21887,6 +22086,9 @@ class RunEngine {
     } catch (error62) {
       if (error62 instanceof SandError && (error62.status >= 500 || error62.status === 429))
         return run;
+      const refused = run.owner && error62 instanceof SandError ? refusal(run, error62) : null;
+      if (refused)
+        return this.fail(run, "failed", refused);
       const message2 = error62 instanceof Error ? error62.message : String(error62);
       return this.fail(run, "failed", { code: "internal", message: `Sand refused the run: ${message2}` });
     }
@@ -21907,14 +22109,14 @@ class RunEngine {
   }
   async check(run) {
     const sand = this.options.sand;
-    const who = { identity: run.identity, sessionId: run.sessionId, actor: actorOf(run) };
+    const who = { ...sandOwner(run), sessionId: run.sessionId, actor: actorOf(run) };
     let status;
     try {
       ({ status } = await sand.waitPrompt({ ...who, promptId: run.promptId, timeoutSeconds: 0 }));
     } catch (error62) {
       if (error62 instanceof SandError && error62.status === 404)
         return this.resume(run, { code: "internal", message: "the Sand session of the run is gone" }, true);
-      return run;
+      return this.revoked(run, error62) ?? run;
     }
     if (status === "running")
       return this.heartbeat(run);
@@ -21937,11 +22139,11 @@ class RunEngine {
   async heartbeat(run) {
     let cursor;
     try {
-      ({ cursor } = await this.options.sand.events({ identity: run.identity, sessionId: run.sessionId, actor: actorOf(run), after: run.activitySeq }));
+      ({ cursor } = await this.options.sand.events({ ...sandOwner(run), sessionId: run.sessionId, actor: actorOf(run), after: run.activitySeq }));
     } catch (error62) {
       if (error62 instanceof SandError && error62.status === 404)
         return this.resume(run, { code: "internal", message: "the Sand session of the run is gone" }, true);
-      return run;
+      return this.revoked(run, error62) ?? run;
     }
     const now = this.now();
     if (cursor > run.activitySeq)
@@ -21952,6 +22154,11 @@ class RunEngine {
       return run;
     await this.stop(run);
     return this.resume(run, { code: "internal", message: `the Sand session had no activity for ${Math.round(limit / 1000)} s` }, false);
+  }
+  revoked(run, error62) {
+    if (!run.owner || !(error62 instanceof SandError) || error62.code !== "grant_required")
+      return null;
+    return this.fail(run, "failed", refusal(run, error62));
   }
   async resume(run, error62, newSession) {
     if (run.resumes >= MAX_RESUMES)
@@ -21972,7 +22179,7 @@ class RunEngine {
     if (!session)
       return this.fail(run, "failed", { code: "internal", message: `the persona "${run.persona}" is gone from the registry` });
     const sand = this.options.sand;
-    const who = { identity: run.identity, sessionId: run.sessionId, actor: actorOf(run) };
+    const who = { ...sandOwner(run), sessionId: run.sessionId, actor: actorOf(run) };
     if (session.mode === "message") {
       let items;
       try {
@@ -21997,7 +22204,7 @@ class RunEngine {
     try {
       const { promptId } = await sand.sendPrompt({
         ...who,
-        actorName: run.callerName,
+        actorName: actorNameOf(run),
         content: hintPrompt(state, session.mode),
         clientRequestId: await stableId("run-prompt", `${run.id}/${run.followUps + 1}`)
       });
@@ -22017,7 +22224,7 @@ class RunEngine {
       let status;
       try {
         ({ status } = await this.options.sand.waitPrompt({
-          identity: run.identity,
+          ...sandOwner(run),
           sessionId: run.sessionId,
           actor: actorOf(run),
           promptId: run.promptId,
@@ -22080,7 +22287,8 @@ function json2(body, status = 200, extra = {}) {
   securityHeaders(headers, false);
   return Response.json(body, { status, headers });
 }
-var FEATURES = ["input.schema", "output.schema", "output.partial", "identity.service", "wait", "callback", "resume"];
+var FEATURES = ["input.schema", "output.schema", "output.partial", "identity.service", "identity.on-behalf-of", "wait", "callback", "resume"];
+var IDENTITY_MODES = ["service", "on-behalf-of"];
 var PERSONA_FIELDS = ["prompt", "skills", "output"];
 var LATER_FIELDS = ["workspace", "connections", "mcpServers"];
 var Name = exports_external.string().regex(/^[a-z][a-z0-9-]{0,62}$/, "must be lower case letters, digits and '-'");
@@ -22094,7 +22302,13 @@ var RunRequest = exports_external.object({
   metadata: exports_external.record(MetadataKey, exports_external.string().max(256)).refine((value) => Object.keys(value).length <= 16, "at most 16 keys").optional(),
   model: exports_external.object({ provider: exports_external.string().min(1).max(64), name: exports_external.string().min(1).max(128).optional() }).strict().optional(),
   limits: exports_external.object({ timeoutSeconds: exports_external.int().min(1).max(86400).optional(), maxTurns: exports_external.int().min(1).max(1000).optional() }).strict().optional(),
-  identity: exports_external.object({ mode: exports_external.string() }).loose().optional(),
+  identity: exports_external.discriminatedUnion("mode", [
+    exports_external.object({ mode: exports_external.literal("service") }).loose(),
+    exports_external.object({
+      mode: exports_external.literal("on-behalf-of"),
+      subject: exports_external.string().regex(/^(user:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "must be the person's object ID, or user:<object ID>")
+    }).strict()
+  ]).optional(),
   callback: exports_external.object({ url: exports_external.string().min(1).max(2048) }).strict().optional()
 }).strict();
 var IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,255}$/;
@@ -22176,8 +22390,45 @@ function runSession(registry2, gateway, run, toolsGateway) {
     ...Object.keys(servers).length > 0 ? { mcp: { servers } } : {},
     labels: runLabels(run),
     title: `run ${persona.id}: ${run.id}`.slice(0, 200),
-    policy: sessionPolicy(agent.id, capabilities)
+    policy: sessionPolicy(agent.id, capabilities, run.repositories)
   };
+}
+function personRepositories(agent, persona, input2) {
+  const config2 = persona.repositories ?? { fixed: [], input: [] };
+  const values = input2 && typeof input2 === "object" && !Array.isArray(input2) ? input2 : {};
+  const keys = new Map;
+  const problems = [];
+  for (const entry of config2.fixed) {
+    const key = repositoryKey(entry);
+    if (key)
+      keys.set(key.toLowerCase(), key);
+  }
+  for (const field of config2.input) {
+    const value = values[field];
+    if (value === undefined || value === null)
+      continue;
+    const key = typeof value === "string" ? repositoryKey(value) : null;
+    if (key)
+      keys.set(key.toLowerCase(), key);
+    else
+      problems.push(`/${field}: not a repository URL or key (owner/name, dev.azure.com/<org>/<project>/<repo> or <host>/<path>)`);
+  }
+  if (problems.length > 0)
+    throw new Problem("invalid_input", "the input names a repository that Agent Plane cannot read", problems);
+  if (keys.size > MAX_REPOSITORIES)
+    throw new Problem("invalid_input", `a run for a person has at most ${MAX_REPOSITORIES} repositories; this one has ${keys.size}`);
+  if (keys.size === 0 && narrowCapabilities(agent.capabilities, persona.capabilities).git !== "none") {
+    throw new Problem("invalid_request", `a run for a person needs its repository list (Sand S7), and the run persona "${persona.id}" with this input gives none: the persona names the repositories in "repositories" (fixed keys or input fields)`);
+  }
+  return [...keys.values()];
+}
+function personOwner(subject, caller) {
+  const objectId = subject.toLowerCase().replace(/^user:/, "");
+  if (caller.serviceId)
+    return `user:${objectId}`;
+  if (caller.userId && caller.userId === objectId)
+    return `user:${objectId}`;
+  throw new Problem("forbidden", caller.userId ? "a person can start a run on behalf of themselves only" : "an agent cannot start a run on behalf of a person");
 }
 function canonical(value) {
   if (Array.isArray(value))
@@ -22201,7 +22452,7 @@ function runView(run, output2, retentionDays = RETENTION_DAYS) {
     status: run.status,
     ...run.requestedBy ? { requestedBy: run.requestedBy } : {},
     ...run.correlationId ? { correlationId: run.correlationId } : {},
-    identity: { mode: "service" },
+    identity: run.owner ? { mode: "on-behalf-of", subject: run.owner.slice("user:".length) } : { mode: "service" },
     metadata: run.metadata,
     input: run.input,
     ...run.model ? { model: run.model } : {},
@@ -22218,12 +22469,15 @@ function runView(run, output2, retentionDays = RETENTION_DAYS) {
     missing: state.missing,
     invalid: Object.entries(state.invalid).map(([field, problems]) => ({ field, problems })),
     result: run.status === "succeeded" ? { output: run.output, ...run.text ? { text: run.text } : {}, artifacts: [] } : null,
-    error: terminal && run.error ? { ...run.error, retryable: run.error.code !== "cancelled" } : null
+    error: terminal && run.error ? { ...run.error, retryable: !NOT_RETRYABLE.includes(run.error.code) } : null
   };
 }
+var NOT_RETRYABLE = ["cancelled", "forbidden", "policy_required"];
 function canReadRun(registry2, run, caller) {
   if (run.caller === caller.principal)
     return true;
+  if (run.owner)
+    return run.owner === caller.principal;
   if (caller.roles.includes(AUDITOR_ROLE))
     return true;
   const agent = registry2.agents.get(run.agent);
@@ -22252,13 +22506,14 @@ function createRunsApi(options) {
         if (record2[field] !== undefined)
           throw new Problem("unsupported_feature", `"${field}" is not supported by this version of Agent Plane`);
       }
+      const mode = record2.identity?.mode;
+      if (mode !== undefined && !IDENTITY_MODES.includes(mode)) {
+        throw new Problem("unsupported_feature", `identity.mode "${String(mode)}": Agent Plane runs the agent's own work ("service") or a person's ("on-behalf-of")`);
+      }
     }
     const parsed = RunRequest.safeParse(data);
     if (!parsed.success) {
       throw new Problem("invalid_request", "the request is not valid", parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "(body)"}: ${issue2.message}`));
-    }
-    if (parsed.data.identity && parsed.data.identity.mode !== "service") {
-      throw new Problem("unsupported_feature", `identity.mode "${parsed.data.identity.mode}": Agent Plane runs an agent's work only (mode "service")`);
     }
     return parsed.data;
   }
@@ -22287,6 +22542,8 @@ function createRunsApi(options) {
     const inputProblems = validateJson(loaded.input, req.input);
     if (inputProblems.length > 0)
       throw new Problem("invalid_input", "the input does not match the input schema of the persona", inputProblems);
+    const owner = req.identity?.mode === "on-behalf-of" ? personOwner(req.identity.subject, caller) : null;
+    const repositories = owner ? personRepositories(agent, persona, req.input) : null;
     let model = persona.model ?? null;
     if (req.model) {
       const asked = modelRef(req.model);
@@ -22312,6 +22569,8 @@ function createRunsApi(options) {
       caller: caller.principal,
       callerName: caller.name,
       requestedBy: req.requestedBy?.toLowerCase() ?? null,
+      owner,
+      repositories,
       correlationId: req.correlationId ?? null,
       metadata: req.metadata ?? {},
       input: req.input,
@@ -22336,6 +22595,9 @@ function createRunsApi(options) {
       identity,
       sessionId: null,
       sandboxId: null,
+      sandboxCleanup: null,
+      sandboxCleanupAttempts: 0,
+      sandboxCleanupError: null,
       promptId: null,
       cancelRequested: false,
       createdAt: now.toISOString(),
@@ -22362,6 +22624,7 @@ function createRunsApi(options) {
         console.error(`agentplane: the sweep of ${run.id} failed: ${cause instanceof Error ? cause.message : cause}`);
       }
     }
+    await engine.retryCleanups();
     await options.webhooks?.deliverDue();
   }
   function location(run) {
@@ -22411,6 +22674,7 @@ function createRunsApi(options) {
   }
   return {
     sweep,
+    settled: () => engine.settled(),
     async handle(request, registry2, caller, parts, url2) {
       try {
         return await route(request, registry2, caller, parts, url2);
@@ -22435,6 +22699,20 @@ var runAnswer = (description) => ({
   content: { "application/json": { schema: ref("Run") } }
 });
 var runId = { name: "id", in: "path", required: true, schema: { type: "string" } };
+var identity = {
+  oneOf: [
+    { type: "object", required: ["mode"], properties: { mode: { const: "service" } } },
+    {
+      type: "object",
+      required: ["mode", "subject"],
+      additionalProperties: false,
+      properties: {
+        mode: { const: "on-behalf-of" },
+        subject: { type: "string", description: "The person's Entra object ID (a request also takes user:<object ID>). The run uses the person's logins in Sand; the person grants the calling service in Sand." }
+      }
+    }
+  ]
+};
 function openApiDocument(version2) {
   return {
     openapi: "3.1.0",
@@ -22516,7 +22794,7 @@ function openApiDocument(version2) {
             metadata: { type: "object", additionalProperties: { type: "string", maxLength: 256 }, maxProperties: 16 },
             model: { type: "object", required: ["provider"], properties: { provider: { type: "string" }, name: { type: "string" } } },
             limits: { type: "object", properties: { timeoutSeconds: { type: "integer", minimum: 1 }, maxTurns: { type: "integer", minimum: 1 } } },
-            identity: { type: "object", properties: { mode: { const: "service" } } },
+            identity,
             callback: {
               type: "object",
               required: ["url"],
@@ -22534,7 +22812,7 @@ function openApiDocument(version2) {
             status: { enum: [...RUN_STATUSES] },
             requestedBy: { type: "string" },
             correlationId: { type: "string" },
-            identity: { type: "object", properties: { mode: { const: "service" } } },
+            identity,
             metadata: { type: "object", additionalProperties: { type: "string" } },
             input: {},
             model: { type: "string" },
@@ -23148,11 +23426,11 @@ function createApi(options) {
     const instructions = input2.kind === "thread" ? threadInstructions(agentInstructions) : agentInstructions;
     const servers = mcpServers(agent, conversations().gateway || "default");
     const members2 = [...new Set((input2.members ?? []).map((member) => checkMember(registry2, input2.agentId, member)))].filter((member) => member !== caller.principal);
-    const identity = sandIdentity2(agent, environment);
+    const identity2 = sandIdentity2(agent, environment);
     const title = input2.title ?? (input2.kind === "chat" ? `Chat with ${agent.displayName}` : `Thread with ${agent.displayName}`);
     const requestId = await sandRequestId(caller.principal, input2.clientRequestId);
     const ref2 = await sand.createSession({
-      identity,
+      identity: identity2,
       actor: caller.principal,
       actorName: caller.name,
       title,
@@ -23193,7 +23471,7 @@ function createApi(options) {
       await deliver(conversation, agent, caller, first, requestId);
       return json3({ conversation: view(registry2, store.get(conversation.id)), created: true }, 201);
     }
-    const { promptId } = await sand.sendPrompt({ identity, sessionId: ref2.sessionId, actor: caller.principal, actorName: caller.name, content: input2.content, clientRequestId: requestId });
+    const { promptId } = await sand.sendPrompt({ identity: identity2, sessionId: ref2.sessionId, actor: caller.principal, actorName: caller.name, content: input2.content, clientRequestId: requestId });
     store.recordInput({ conversationId: conversation.id, actor: caller.principal, clientRequestId: input2.clientRequestId, sandPromptId: promptId });
     return json3({ conversation: view(registry2, store.get(conversation.id)), created: true }, 201);
   }
@@ -23517,6 +23795,8 @@ ${running.id}`, input2.clientRequestId ?? caller.principal)
       now,
       sessionLimits: options.runs.sessionLimits,
       inactivitySeconds: options.runs.inactivitySeconds,
+      sandboxCleanup: options.runs.sandboxCleanup,
+      log: options.runs.log,
       onChange: (run, before) => {
         if (run.status !== before.status)
           webhooks?.changed(run);
@@ -23684,7 +23964,7 @@ ${running.id}`, input2.clientRequestId ?? caller.principal)
       throw cause;
     }
   };
-  return Object.assign(handler, { sweepRuns: async () => runsApi?.sweep() });
+  return Object.assign(handler, { sweepRuns: async () => runsApi?.sweep(), settleRuns: async () => runsApi?.settled() });
 }
 
 // src/onboard.ts
@@ -23740,6 +24020,10 @@ var RunTools = exports_external.object({
   web: exports_external.boolean().default(true),
   mcp: exports_external.array(Id).default([])
 }).strict();
+var RunRepositories = exports_external.object({
+  input: exports_external.array(exports_external.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "must be the name of a top-level input field")).max(20).default([]),
+  fixed: exports_external.array(exports_external.string().min(1).max(300)).max(20).default([])
+}).strict();
 var GitCapability = exports_external.enum(["none", "read", "push-branch"]);
 var PullRequestCapability = exports_external.enum(["none", "draft", "open"]);
 var Capabilities = exports_external.object({
@@ -23756,6 +24040,7 @@ var RunPersona = exports_external.object({
   skills: exports_external.array(AgentFile).default([]),
   tools: RunTools.default({ shell: true, web: true, mcp: [] }),
   capabilities: Capabilities.default(DEFAULT_CAPABILITIES),
+  repositories: RunRepositories.optional(),
   limits: RunLimits.default({ timeoutSeconds: 900, hints: 3 }),
   model: ModelRef.optional(),
   models: exports_external.array(ModelRef).default([])
@@ -23870,6 +24155,15 @@ function checkRegistry(registry2) {
       });
       if (persona.capabilities.pullRequest !== "none" && persona.capabilities.git !== "push-branch") {
         warning(file2, `${at}.capabilities`, `pullRequest "${persona.capabilities.pullRequest}" with git "${persona.capabilities.git}": the agent cannot push the branch of a pull request`);
+      }
+      if (persona.repositories) {
+        persona.repositories.fixed.forEach((entry, n) => {
+          if (!repositoryKey(entry))
+            error63(file2, `${at}.repositories.fixed[${n}]`, `"${entry}" is not a repository key (owner/name, dev.azure.com/<org>/<project>/<repo> or <host>/<path>)`);
+        });
+        if (persona.repositories.fixed.length + persona.repositories.input.length > MAX_REPOSITORIES) {
+          error63(file2, `${at}.repositories`, `at most ${MAX_REPOSITORIES} repositories in all (Sand's limit of a session policy)`);
+        }
       }
       if (!persona.tools.shell || !persona.tools.web) {
         warning(file2, `${at}.tools`, "Sand has no tool profile yet (S4): shell and web set to false are instructions only");
@@ -24087,6 +24381,11 @@ function readRunPersonas(registry2, out) {
       }
       if (!schemas3.input || !schemas3.output)
         continue;
+      const properties = schemas3.input.properties ?? {};
+      persona.repositories?.input.forEach((field, n) => {
+        if (properties[field]?.type !== "string")
+          error63(`repositories.input[${n}]`, `"${field}" is not a string property of the input schema`);
+      });
       const instructions = {
         tools: buildRunInstructions(agent, persona, preamble, skills, schemas3.output, "tools"),
         message: buildRunInstructions(agent, persona, preamble, skills, schemas3.output, "message")
@@ -24398,9 +24697,9 @@ function newAgent(input2) {
   }
   for (const other of registry2.agents.values()) {
     for (const [name, environment] of Object.entries(other.environments)) {
-      const identity = environment.sandIdentity ?? `${other.id}-${name}`;
-      if (identity === input2.sandIdentity)
-        err.push(`agentplane: the Sand identity "${identity}" belongs to the agent "${other.id}" (${name})`);
+      const identity2 = environment.sandIdentity ?? `${other.id}-${name}`;
+      if (identity2 === input2.sandIdentity)
+        err.push(`agentplane: the Sand identity "${identity2}" belongs to the agent "${other.id}" (${name})`);
       if (input2.entraAgentId && environment.entraAgentId === input2.entraAgentId) {
         err.push(`agentplane: the Entra agent ID ${input2.entraAgentId} belongs to the agent "${other.id}" (${name})`);
       }
@@ -24807,7 +25106,7 @@ function conformanceOutputs(input2) {
   return { sum, explanation: `I added the ${list3.length} numbers of the input: ${sum}.` };
 }
 function fakeRunAgent(options) {
-  async function callTool(sessionId, identity, caller, name, value) {
+  async function callTool(sessionId, principal, caller, name, value) {
     const api2 = options.api();
     if (!api2)
       return "no API";
@@ -24819,7 +25118,7 @@ function fakeRunAgent(options) {
         "x-agentplane-principal": caller,
         "x-agentplane-roles": "AgentPlane.Invoke",
         "x-sand-session": sessionId,
-        "x-sand-principal": `agent:${identity}`
+        "x-sand-principal": principal
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { value } } })
     }));
@@ -24846,7 +25145,7 @@ function fakeRunAgent(options) {
       if (!tools || !run)
         return JSON.stringify(outputs);
       for (const [field, value] of Object.entries(outputs)) {
-        const problem3 = await callTool(prompt.sessionId, run.identity, tools.caller, `set_${field}`, value);
+        const problem3 = await callTool(prompt.sessionId, run.owner ?? `agent:${run.identity}`, tools.caller, `set_${field}`, value);
         if (problem3)
           return `I could not set ${field}: ${problem3}`;
       }
@@ -25305,13 +25604,21 @@ async function serve2() {
       console.error("agentplane: AGENTPLANE_RUN_RETENTION_DAYS must be a whole number, at least 7");
       return 2;
     }
+    const cleanup = (env.AGENTPLANE_RUN_SANDBOX_CLEANUP || "delete").toLowerCase();
+    if (cleanup !== "delete" && cleanup !== "keep") {
+      console.error('agentplane: AGENTPLANE_RUN_SANDBOX_CLEANUP must be "delete" or "keep"');
+      return 2;
+    }
+    if (cleanup === "keep")
+      console.error("agentplane: the sandboxes of finished runs are kept (AGENTPLANE_RUN_SANDBOX_CLEANUP=keep)");
     runs = {
       store: runStore,
       sessionLimits: env.AGENTPLANE_SAND_SESSION_LIMITS === "1",
       ...runTools ? { tools: runTools } : {},
       ...callers ? { webhooks: { callers, token: managedIdentityTokens(env.AZURE_CLIENT_ID || undefined) } } : {},
       inactivitySeconds: inactivity,
-      retentionDays: retention
+      retentionDays: retention,
+      sandboxCleanup: cleanup
     };
     if (callers)
       console.error(`agentplane: run webhooks for ${callers.size} callers`);
