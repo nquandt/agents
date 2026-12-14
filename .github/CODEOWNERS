@@ -1,3 +1,4 @@
 # Each agent folder is owned by its team. A change to an agent needs a review by its owners.
 *                         @nquandt
 /agents/agent-sandbox*    @nquandt
+/agents/footing*          @nquandt
