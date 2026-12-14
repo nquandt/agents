@@ -1,1 +1,1 @@
-agentplane v0.8.0 (built before the public history; the registry schema is unchanged through v0.9.3)
+agentplane v0.10.1 (built with "bun build src/main.ts --target bun --external @azure/identity"; the same bundle as v0.10.0)
