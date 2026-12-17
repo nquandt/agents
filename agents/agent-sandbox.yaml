@@ -26,3 +26,7 @@ elevations: []
 a2a:
   mayCall: []
   acceptsFrom: []
+# The Orchestra projects where an owner may pick this agent (Orchestra docs/design/project-agents.md §3).
+orchestra:
+  projects:
+    - { project: platform, lead: engineer, worker: engineer }
